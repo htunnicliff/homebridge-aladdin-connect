@@ -1,56 +1,36 @@
-import { spawn, spawnSync } from "node:child_process";
-import { watch } from "node:fs";
+import { spawn } from "node:child_process";
+import { resolve } from "node:path";
+import ts from "typescript";
 
-function startHomebridge() {
-  return spawn(
-    process.execPath,
-    [
-      "--inspect",
-      "--trace-warnings",
-      "./node_modules/.bin/homebridge",
-      "-I",
-      "-D",
-      "--user-storage-path",
-      "./config",
-    ],
-    { stdio: "inherit" },
-  );
-}
+const root = resolve(import.meta.dirname, "..");
+const compiler = ts.createWatchCompilerHost(
+  resolve(root, "tsconfig.json"),
+  { noEmitOnError: true, preserveWatchOutput: true },
+  ts.sys,
+);
 
-// npm run watch builds and links the plugin before starting this script.
-let homebridge = startHomebridge();
-let timer;
-const watcher = watch("src", { recursive: true }, (_, file) => {
-  if (file && !file.endsWith(".ts")) return;
-  clearTimeout(timer);
-  timer = setTimeout(() => {
-    const build = spawnSync(
-      process.execPath,
-      ["node_modules/typescript/bin/tsc", "--noEmitOnError"],
-      {
-        stdio: "inherit",
-      },
-    );
-    if (build.status !== 0) return;
-    if (homebridge.exitCode !== null || homebridge.signalCode !== null) {
-      restart();
-    } else if (!homebridge.killed) {
-      homebridge.once("exit", restart);
-      homebridge.kill();
-    }
-  }, 150);
+// The initial compile runs synchronously. Start Node afterward so the first
+// emit doesn't trigger a redundant restart.
+const watcher = ts.createWatchProgram(compiler);
+const homebridge = spawn(
+  process.execPath,
+  [
+    "--watch",
+    "--watch-preserve-output",
+    "--inspect",
+    "--trace-warnings",
+    resolve(root, "node_modules/homebridge/bin/homebridge.js"),
+    "--insecure",
+    "--debug",
+    "--user-storage-path",
+    resolve(root, "config"),
+  ],
+  { cwd: root, stdio: "inherit" },
+);
+homebridge.once("exit", (code) => {
+  watcher.close();
+  process.exitCode = code ?? 0;
 });
 
-function restart() {
-  homebridge = startHomebridge();
-}
-
-function stop() {
-  watcher.close();
-  clearTimeout(timer);
-  homebridge.off("exit", restart);
-  homebridge.kill();
-}
-
-process.on("SIGINT", stop);
-process.on("SIGTERM", stop);
+process.once("SIGINT", () => homebridge.kill());
+process.once("SIGTERM", () => homebridge.kill());

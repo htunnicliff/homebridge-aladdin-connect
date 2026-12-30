@@ -46,8 +46,9 @@ npm run watch
 ```
 
 This builds and links the plugin, then starts Homebridge in debug mode using the local
-`./config` directory. Changes to TypeScript files under `src` restart Homebridge after a
-successful build. Stop any conflicting Homebridge instances before running this command.
+`./config` directory. TypeScript watches `src` and emits JavaScript only after a
+successful build. Node restarts Homebridge when a loaded module changes.
+Stop any conflicting Homebridge instances before running this command.
 You can adjust the startup options in [scripts/watch.mjs](./scripts/watch.mjs).
 
 ## Versioning
