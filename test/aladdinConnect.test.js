@@ -1,9 +1,8 @@
 // Tests run against the compiled plugin in dist/ with a fake Genie/Cognito API plugged in as the
-// axios adapter, so the real retry and caching behaviour is exercised without network access.
+// fetch implementation, so the real retry and caching behaviour is exercised without network access.
 const { test, beforeEach } = require("node:test");
 const assert = require("node:assert/strict");
 const { format } = require("node:util");
-const { AxiosError } = require("axios");
 const { AladdinConnect } = require("../dist/aladdinConnect");
 
 const log = { debug() {}, info() {}, warn() {}, error() {} };
@@ -34,39 +33,17 @@ function fakeApi() {
     ownership: "owned",
     invites: [],
   };
-  api.adapter = async (config) => {
-    const url = config.url;
+  api.fetch = async (url, config) => {
     const target = config.headers?.["X-Amz-Target"] ?? "";
-    const body =
-      typeof config.data === "string"
-        ? JSON.parse(config.data || "{}")
-        : config.data;
+    const body = config.body && JSON.parse(config.body);
     api.calls.push({
-      method: config.method,
+      method: config.method ?? "GET",
       url,
       flow: body?.AuthFlow,
       body,
       auth: config.headers?.Authorization,
     });
-    const reply = (status, data) => {
-      const response = {
-        status,
-        statusText: String(status),
-        headers: {},
-        config,
-        data,
-      };
-      if (status >= 400) {
-        throw new AxiosError(
-          `HTTP ${status}`,
-          AxiosError.ERR_BAD_RESPONSE,
-          config,
-          null,
-          response,
-        );
-      }
-      return response;
-    };
+    const reply = (status, data) => Response.json(data, { status });
     if (url.includes("cognito-idp") && target.endsWith("InitiateAuth")) {
       if (body.AuthFlow === "REFRESH_TOKEN_AUTH" && api.refreshStatus !== 200) {
         return reply(
@@ -131,13 +108,13 @@ let client;
 
 const { setImmediate: nextTurn } = require("node:timers/promises");
 
-beforeEach(() => {
+beforeEach((t) => {
   api = fakeApi();
   client = new AladdinConnect(log, {
     username: "me@example.com",
     password: "secret",
   });
-  client.session.defaults.adapter = api.adapter;
+  t.mock.method(globalThis, "fetch", (...args) => api.fetch(...args));
   // Never let a real poll timer outlive its test.
   client.scheduled = [];
   client.schedulePoll = (ms) => {
@@ -173,30 +150,40 @@ test("a rejected login is not retried", async () => {
   assert.equal(logins(), 1);
 });
 
-test("server errors are retried", async () => {
-  let failures = 1;
-  const inner = api.adapter;
-  client.session.defaults.adapter = async (config) => {
-    if (config.url.endsWith("/devices") && failures-- > 0) {
-      const response = {
-        status: 503,
-        statusText: "503",
-        headers: {},
-        config,
-        data: {},
-      };
-      throw new AxiosError(
-        "HTTP 503",
-        AxiosError.ERR_BAD_RESPONSE,
-        config,
-        null,
-        response,
-      );
+test("retries transport errors, throttling and server failures with fresh timeouts", async () => {
+  const inner = api.fetch;
+  const signals = new Set();
+  api.fetch = async (url, config) => {
+    if (url.endsWith("/devices")) {
+      signals.add(config.signal);
+      if (signals.size === 1) throw new TypeError("fetch failed");
+      if (signals.size === 2) return new Response(null, { status: 429 });
+      if (signals.size === 3)
+        return new Response("Unavailable", { status: 503 });
     }
-    return inner(config);
+    return inner(url, config);
   };
-  const doors = await client.getAllDoors();
-  assert.equal(doors.length, 1);
+  assert.equal((await client.getAllDoors()).length, 1);
+  assert.equal(signals.size, 4);
+});
+
+test("a failed operation releases the queue for the next door request", async () => {
+  const inner = api.fetch;
+  const order = [];
+  api.fetch = async (url, config) => {
+    if (!url.endsWith("/devices")) return inner(url, config);
+    order.push("start");
+    await nextTurn();
+    order.push("end");
+    if (order.length === 2) return new Response("Bad request", { status: 400 });
+    return inner(url, config);
+  };
+  const first = client.getAllDoors();
+  const second = client.getAllDoors();
+  await assert.rejects(first, /HTTP 400/);
+  assert.equal((await second).length, 1);
+  assert.deepEqual(order, ["start", "end", "start", "end"]);
+  assert.equal(logins(), 1);
 });
 
 test("an expired access token is renewed with the refresh token, not the password", async () => {
@@ -374,7 +361,9 @@ test("subscriptions are asynchronous, isolated by client and door, and removable
   const d = { deviceId: 42, index: 1, name: "Garage Door" };
   const updates = [];
   other.subscribe(d, () => updates.push("other client"));
-  const second = client.subscribe({ ...d, index: 2 }, () => updates.push("other door"));
+  const second = client.subscribe({ ...d, index: 2 }, () =>
+    updates.push("other door"),
+  );
   const first = client.subscribe(d, (info) => updates.push(info.name));
   assert.deepEqual(client.scheduled, [0]);
   await client.poll();
