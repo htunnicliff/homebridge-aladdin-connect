@@ -53,6 +53,7 @@ The following are outputs from frequently run commands. Reference them instead o
 ├── dist/                 # Compiled JavaScript output (gitignored)
 ├── src/                  # TypeScript source code
 │   ├── aladdinConnect.ts # Main API client for Aladdin Connect service
+│   ├── http.ts           # HTTP requests and retry handling
 │   ├── index.ts          # Plugin registration entry point
 │   ├── platform.ts       # Main platform implementation
 │   ├── platformAccessory.ts # Garage door accessory implementation
@@ -62,7 +63,7 @@ The following are outputs from frequently run commands. Reference them instead o
 ├── .eslintrc.yaml        # ESLint configuration
 ├── .prettierrc.yaml      # Prettier formatting rules
 ├── config.schema.json    # Homebridge Config UI X schema
-└── nodemon.json          # Development watch configuration
+└── scripts/watch.mjs     # Development watcher
 ```
 
 ### Key npm Scripts
@@ -71,7 +72,7 @@ The following are outputs from frequently run commands. Reference them instead o
   "build": "rm -rf ./dist && tsc",
   "lint": "npm run eslint && npm run prettier",
   "lint-fix": "npm run eslint-fix && npm run prettier-fix",
-  "watch": "npm run build && npm link && nodemon",
+  "watch": "npm run build && npm link && node scripts/watch.mjs",
   "test": "npm install"
 }
 ```
