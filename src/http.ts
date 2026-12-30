@@ -27,8 +27,16 @@ function parseBody(text: string): unknown {
 }
 
 export async function request<T>(url: string, options: RequestInit): Promise<T> {
-  for (let attempt = 0; ; attempt++) {
-    let retryAfter = 0;
+  const maxRetries = 3;
+  let attempt = 0;
+  let lastError: unknown;
+  let retryAfter = 0;
+  while (attempt <= maxRetries) {
+    if (attempt > 0) {
+      const backoff = Math.max(100 * 2 ** attempt, retryAfter);
+      await delay(backoff * (1 + Math.random() * 0.2));
+    }
+    retryAfter = 0;
     try {
       const response = await fetch(url, { ...options, signal: AbortSignal.timeout(5000) });
       const data = parseBody(await response.text());
@@ -40,14 +48,12 @@ export async function request<T>(url: string, options: RequestInit): Promise<T> 
     } catch (error) {
       // Repeating a bad password can lock the account. Only retry transport failures,
       // throttling and server errors.
-      if (
-        attempt >= 3 ||
-        (error instanceof HttpError && error.status !== 429 && error.status < 500)
-      ) {
+      if (error instanceof HttpError && error.status !== 429 && error.status < 500) {
         throw error;
       }
-      const backoff = Math.max(200 * 2 ** attempt, retryAfter);
-      await delay(backoff * (1 + Math.random() * 0.2));
+      lastError = error;
+      attempt++;
     }
   }
+  throw lastError;
 }

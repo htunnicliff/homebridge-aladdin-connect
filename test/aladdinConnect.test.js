@@ -225,6 +225,10 @@ test("a refresh that fails for another reason keeps the refresh token and skips 
   await client.getAllDoors();
   api.refreshStatus = 503; // outlasts the retries
   await assert.rejects(client.getAllDoors());
+  assert.equal(
+    count((c) => c.flow === "REFRESH_TOKEN_AUTH"),
+    4,
+  );
   api.refreshStatus = 200;
   await client.getAllDoors();
   const flows = api.calls.filter((c) => c.flow).map((c) => c.flow);
