@@ -62,7 +62,7 @@ The following are outputs from frequently run commands. Reference them instead o
 ├── .eslintrc.yaml        # ESLint configuration
 ├── .prettierrc.yaml      # Prettier formatting rules
 ├── config.schema.json    # Homebridge Config UI X schema
-└── nodemon.json          # Development watch configuration
+└── scripts/watch.mjs     # Development watcher
 ```
 
 ### Key npm Scripts
@@ -71,7 +71,7 @@ The following are outputs from frequently run commands. Reference them instead o
   "build": "rm -rf ./dist && tsc",
   "lint": "npm run eslint && npm run prettier",
   "lint-fix": "npm run eslint-fix && npm run prettier-fix",
-  "watch": "npm run build && npm link && nodemon",
+  "watch": "npm run build && npm link && node scripts/watch.mjs",
   "test": "npm install"
 }
 ```

@@ -15,8 +15,8 @@ tsconfig.json
 # vscode
 .vscode
 
-# nodemon
-nodemon.json
+# Development watcher
+scripts/watch.mjs
 
 # Logs
 logs
