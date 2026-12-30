@@ -2,9 +2,6 @@ import { Logger } from 'homebridge';
 import * as https from 'https';
 import axios, { AxiosInstance, AxiosResponse } from 'axios';
 import axiosRetry from 'axios-retry';
-import PubSub from 'pubsub-js';
-import Token = PubSubJS.Token;
-import AsyncLock from 'async-lock';
 import { createHmac } from 'crypto';
 
 interface AwsCognitoInitiateAuthResponse {
@@ -131,8 +128,18 @@ export interface AladdinConnectConfig {
  */
 export const COMMAND_TIMEOUT_MS = 60 * 1000;
 
+// Each operation waits for its predecessor, even when that predecessor failed.
+class Mutex {
+  private tail = Promise.resolve();
+
+  run<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.tail.then(operation);
+    this.tail = result.then(() => undefined, () => undefined);
+    return result;
+  }
+}
+
 export class AladdinConnect {
-  private static readonly PUB_SUB_DOOR_STATUS_TOPIC = 'door';
 
   private static readonly DOOR_STATUS_POLL_INTERVAL_MS_DEFAULT = 15 * 1000;
   private static readonly DOOR_STATUS_POLL_INTERVAL_MS_MIN = 5 * 1000;
@@ -157,10 +164,10 @@ export class AladdinConnect {
   private static readonly AUTH_CLIENT_SECRET =
     '7bokto0ep96055k42fnrmuth84k7jdcjablestb7j53o8lp63v5';
 
-  private static readonly DOOR_STATUS_LOCK = 'DOOR_STATUS';
-  private static readonly AUTH_LOCK = 'AUTH';
-
-  private readonly lock = new AsyncLock();
+  private readonly doorLock = new Mutex();
+  private readonly authLock = new Mutex();
+  private readonly events = new EventTarget();
+  private readonly subscriptions = new Map<symbol, () => void>();
   private readonly session: AxiosInstance;
 
   private accessToken: string | null = null;
@@ -197,15 +204,12 @@ export class AladdinConnect {
     });
   }
 
-  subscribe(door: AladdinDoor, func: (info: AladdinDoor) => void): Token {
-    const isFirstSubscription =
-      PubSub.countSubscriptions(AladdinConnect.PUB_SUB_DOOR_STATUS_TOPIC) === 0;
-    const token = PubSub.subscribe(AladdinConnect.doorStatusTopic(door), (_, data) => {
-      if (!data) {
-        return;
-      }
+  subscribe(door: AladdinDoor, func: (info: AladdinDoor) => void): symbol {
+    const key = AladdinConnect.doorKey(door);
+    const token = Symbol(key);
+    const listener = (event: Event) => {
       try {
-        func(data);
+        func((event as CustomEvent<AladdinDoor>).detail);
       } catch (error: unknown) {
         this.log.error(
           '[API] Failed to apply status update for door %s; %s',
@@ -213,20 +217,19 @@ export class AladdinConnect {
           AladdinConnect.describeError(error),
         );
       }
-    });
-    this.log.debug('[API] Status subscription added for door %s [token=%s]', door.name, token);
-
-    // When this is the first subscription, start polling to publish updates.
-    if (isFirstSubscription) {
+    };
+    this.events.addEventListener(key, listener);
+    this.subscriptions.set(token, () => this.events.removeEventListener(key, listener));
+    this.log.debug('[API] Status subscription added for door %s', door.name);
+    if (this.subscriptions.size === 1) {
       this.schedulePoll(0);
     }
     return token;
   }
 
-  // noinspection JSUnusedGlobalSymbols
-  unsubscribe(token: Token): void {
-    PubSub.unsubscribe(token);
-    this.log.debug('[API] Status subscription removed for token %s', token);
+  unsubscribe(token: symbol): void {
+    this.subscriptions.get(token)?.();
+    this.subscriptions.delete(token);
   }
 
   private schedulePoll(delayMs: number): void {
@@ -239,7 +242,7 @@ export class AladdinConnect {
   private async poll(): Promise<void> {
     this.pollTimer = null;
     // Stop polling when there are no active subscriptions.
-    if (PubSub.countSubscriptions(AladdinConnect.PUB_SUB_DOOR_STATUS_TOPIC) === 0) {
+    if (this.subscriptions.size === 0) {
       this.log.debug('[API] There are no door status subscriptions; skipping poll');
       return;
     }
@@ -255,7 +258,8 @@ export class AladdinConnect {
       }
       this.consecutivePollFailures = 0;
       doors.forEach((doorStatus) => {
-        PubSub.publish(AladdinConnect.doorStatusTopic(doorStatus), doorStatus);
+        const key = AladdinConnect.doorKey(doorStatus);
+        setImmediate(() => this.events.dispatchEvent(new CustomEvent(key, { detail: doorStatus })));
       });
       this.settlePendingCommands(doors);
       const moving = doors.some((door) =>
@@ -305,7 +309,7 @@ export class AladdinConnect {
   }
 
   async getAllDoors(): Promise<AladdinDoor[]> {
-    return this.lock.acquire(AladdinConnect.DOOR_STATUS_LOCK, async (): Promise<AladdinDoor[]> => {
+    return this.doorLock.run(async (): Promise<AladdinDoor[]> => {
       const response: AxiosResponse<AladdinDevicesEntity> = await this.withAccessToken((token) =>
         this.session.get(`https://${AladdinConnect.API_HOST}/devices`, {
           headers: { Authorization: `Bearer ${token}` },
@@ -352,7 +356,7 @@ export class AladdinConnect {
    * holding the requested target at exactly the moment fast polling stops.
    */
   async setDoorStatus(door: AladdinDoor, desiredStatus: AladdinDesiredDoorStatus): Promise<number> {
-    await this.lock.acquire(AladdinConnect.DOOR_STATUS_LOCK, async () => {
+    await this.doorLock.run(async () => {
       const command = desiredStatus === AladdinDesiredDoorStatus.OPEN ? 'OPEN_DOOR' : 'CLOSE_DOOR';
       let response: AxiosResponse;
       try {
@@ -428,7 +432,7 @@ export class AladdinConnect {
   }
 
   private async getAccessToken(): Promise<string> {
-    return this.lock.acquire(AladdinConnect.AUTH_LOCK, async () => {
+    return this.authLock.run(async () => {
       if (this.accessToken && Date.now() < this.accessTokenExpiresAt) {
         return this.accessToken;
       }
@@ -591,7 +595,4 @@ export class AladdinConnect {
     return `${door.deviceId}.${door.index}`;
   }
 
-  private static doorStatusTopic(door: AladdinDoor): string {
-    return `${AladdinConnect.PUB_SUB_DOOR_STATUS_TOPIC}.${AladdinConnect.doorKey(door)}`;
-  }
 }
